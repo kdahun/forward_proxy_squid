@@ -1,0 +1,80 @@
+# ────────────────────────────────────────────────────────────
+# Squid Forward Proxy 설정 (HAProxy haproxy.cfg 대응)
+# 환경변수 치환: entrypoint.sh 가 sed 로 ${SHORE_HOST}, ${SHORE_PORT},
+#               ${CA_HOST}, ${CA_PORT} 를 실제 값으로 교체한 뒤 기동
+# ────────────────────────────────────────────────────────────
+
+# ── 프로세스 권한 (Docker: root 로 실행해야 /dev/stdout 접근 가능) ──
+cache_effective_user nobody
+cache_effective_group nogroup
+
+# ── 기본 설정 ─────────────────────────────────────────────────
+http_port 28080 accel defaultsite=${SHORE_HOST}:${SHORE_PORT} no-vhost
+
+# 캐싱 비활성화 (순수 프록시 모드)
+cache deny all
+
+# 로그: stdout/stderr 로 출력 (Docker 환경)
+access_log  stdio:/dev/stdout combined
+cache_log   stdio:/dev/stderr
+
+# 임시 디버그: TLS/연결 상세 로그 (확인 후 제거)
+debug_options 5,3 11,3 32,3 83,3
+
+# ── mTLS 백엔드 연결 ──────────────────────────────────────────
+# HAProxy: server rest-api ${SHORE_HOST}:${SHORE_PORT} ssl crt client.pem ca-file ca.crt verify required
+# Squid:   cache_peer 로 동일 효과 구현
+#   ssl            : HTTPS(TLS) 연결 활성화
+#   sslcert/sslkey : 클라이언트 인증서 → mTLS (HAProxy의 crt client.pem 분리)
+#   sslcafile      : 서버 인증서 검증용 CA → TLS 핸드셰이크 중 OpenSSL 자동 검증
+#   sslflags=VERIFY_PEER : 서버 인증서 검증 필수 (불일치 시 연결 차단)
+#   tls-min-version=1.2  : TLS 1.2 이상만 허용
+cache_peer ${SHORE_HOST} parent ${SHORE_PORT} 0 \
+    no-query no-digest no-netdb-exchange \
+    originserver tls \
+    tls-cert=/tmp/squid_certs/client.crt \
+    tls-key=/tmp/squid_certs/client.key \
+    tls-cafile=/tmp/squid_certs/ca.crt \
+    tls-min-version=1.2 \
+    tls-domain=proxy.example.com \
+    name=shore_peer
+
+# ── OCSP External ACL Helper (비활성화 — CA 연동 확인 전 임시 주석) ──
+# external_acl_type ocsp_verify ttl=3600 negative_ttl=60 concurrency=1 %SRC \
+#     /usr/bin/python3 /etc/squid/ocsp_helper.py
+#
+# acl peer_cert_ok external ocsp_verify
+
+# ── 허용 Path ACL ────────────────────────────────────────────
+acl allowed_paths urlpath_regex ^/api/test|^/api/login|^/ws|^/hello|^/api/register|^/api/certificate|^/api/subscriptions
+
+# ── 접근 제어 ─────────────────────────────────────────────────
+acl OPTIONS method OPTIONS
+http_access allow OPTIONS                     # CORS preflight 통과
+http_access deny  !allowed_paths              # 허용 경로 외 모두 차단
+# http_access deny  !peer_cert_ok             # OCSP 검증 비활성화 중
+http_access allow  allowed_paths
+http_access deny  all
+
+# ── 백엔드 라우팅 ─────────────────────────────────────────────
+# 모든 요청을 shore_peer 로만 전달 (direct 연결 금지)
+never_direct      allow all
+cache_peer_access shore_peer allow all
+
+# ── WebSocket 지원 ───────────────────────────────────────────
+http_upgrade_request_protocols WebSocket allow all
+
+# Squid 가 hop-by-hop 으로 처리해서 strip 하는 것을 방지
+request_header_access Upgrade allow all
+request_header_access Connection allow all
+reply_header_access Upgrade allow all
+reply_header_access Connection allow all
+
+# ── X-Forwarded-For 헤더 전달 ────────────────────────────────
+forwarded_for on
+
+# ── 연결 타임아웃 (HAProxy defaults 와 일치) ─────────────────
+connect_timeout         5 seconds    # HAProxy timeout connect 5s
+read_timeout            30 minutes   # HAProxy timeout server  30m
+write_timeout           30 minutes
+persistent_request_timeout 30 minutes

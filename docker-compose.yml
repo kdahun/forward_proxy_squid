@@ -1,0 +1,25 @@
+services:
+
+  # ── Forward Proxy (선박 측) — Squid ──────────────────────────
+  forward-proxy-squid:
+    build: .
+    container_name: forward-proxy-squid
+    ports:
+      - "28080:28080"
+    env_file:
+      - .env
+    environment:
+      SHORE_HOST: ${SHORE_HOST}
+      SHORE_PORT: ${SHORE_PORT}
+      CA_URL:     ${CA_URL}
+      CA_HOST:    ${CA_HOST}
+      CA_PORT:    ${CA_PORT}
+    restart: unless-stopped
+    volumes:
+      - ./certs:/etc/squid/certs:rw  # mTLS 인증서 (client.key 사전 배치, client.crt 자동 발급)
+
+    logging:
+      driver: "local"
+      options:
+        max-size: "5m"
+        max-file: "3"
