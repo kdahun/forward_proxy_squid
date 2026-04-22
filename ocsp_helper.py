@@ -27,14 +27,13 @@ SHORE_HOST = os.environ.get("SHORE_HOST", "localhost")
 SHORE_PORT = os.environ.get("SHORE_PORT", "29090")
 CA_HOST    = os.environ.get("CA_HOST", "192.168.50.25")
 CA_PORT    = os.environ.get("CA_PORT", "8080")
-CERT_DIR   = "/etc/squid/certs"
+CERT_DIR   = "/tmp/squid_certs"
 TMP_DIR    = "/tmp/ocsp_helper"
 OCSP_URL   = f"http://{CA_HOST}:{CA_PORT}/pki/ocsp"
 CRL_URL    = f"http://{CA_HOST}:{CA_PORT}/pki/crl"
 
-# ── 인메모리 캐시 (Squid ttl 과 별개로 Python 레벨 캐시) ──────
-# { serial_hex: {"status": str, "expires_at": float} }
-_cache: dict = {}
+# 캐시 제거: 매 TLS Handshake마다 OCSP 검증
+_cache: dict = {}  # 미사용 (하위 호환용 선언만 유지)
 
 os.makedirs(TMP_DIR, exist_ok=True)
 
@@ -187,24 +186,13 @@ def verify() -> str:
         log("serial 추출 실패 → Soft fail (OK)")
         return "OK"
 
-    # Python 레벨 캐시 확인
-    cached = _cache.get(serial)
-    if cached and cached["expires_at"] > time.time():
-        status = cached["status"]
-        log(f"캐시 적중 serial={serial} status={status}")
-        return "ERR" if status == "REVOKED" else "OK"
-
-    # OCSP 검증 (verify_cert.sh [2/2])
-    status, expires_at = check_ocsp(cert_file, serial)
+    # OCSP 검증 (매 Handshake마다 실행, 캐시 없음)
+    status, _ = check_ocsp(cert_file, serial)
 
     if status == "ERROR":
-        # OCSP 미응답 → CRL 폴백 (verify_cert.sh [1/2])
+        # OCSP 미응답 → CRL 폴백
         log(f"OCSP 미응답 → CRL 폴백 serial={serial}")
         status = check_crl(serial)
-        expires_at = time.time() + 3600
-
-    # 캐시 저장
-    _cache[serial] = {"status": status, "expires_at": expires_at}
 
     if status == "REVOKED":
         log(f"REVOKED serial={serial} → Hard fail (ERR)")
